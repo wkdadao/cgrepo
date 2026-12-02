@@ -1,0 +1,25 @@
+PASS fixed-point rounding, negative values, overflow
+PASS capacity-one FIFO and failed push retains payload
+PASS SPSC concurrent publication and visibility
+PASS economic values after revisions, cancellation, duplicate delivery
+PASS transport gaps heal; business duplicates and old revisions ignored
+PASS strict joins never combine different position epochs
+PASS same journal under single
+PASS same journal under dual
+PASS same journal under split
+PASS logical state partitioning independent of physical placement
+PASS custom placement moves individual processors without changing semantics
+PASS capacity one, budget one, slow B: no deadlock or partial fan-out duplicates
+PASS journal text round trip preserves cuts and all business fields
+PASS unresolved source gap yields UNKNOWN and reproducible recovery prefix
+PASS conflicting same business version cannot silently become OK
+PASS stale valuation and conversion produce null, not invented zero
+PASS missing GBP price and conversion are explicit
+PASS silent partitions still advance cuts, including final empty cut
+PASS same transport sequence with different content is a source conflict
+PASS different source generation is rejected instead of resetting sequence
+PASS reorder capacity fails explicitly instead of losing trades
+PASS 1000 trades with revisions, cancellations, reordering: independent final-value oracle
+PASS invalid runtime and replay metadata are rejected
+PASS truncated, trailing, and malformed journals fail closed
+All 24 tests passed

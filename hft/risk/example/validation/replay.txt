@@ -1,0 +1,8 @@
+layout=single partitions=2 capacity=8 budget=8
+account=1 epoch=4 through=24 grossUSD=1944900.000000 mtmUSD=4500.000000 activeTrades=2 decision=BREACH flags=GROSS_BREACH
+account=2 epoch=4 through=24 grossUSD=0.000000 mtmUSD=0.000000 activeTrades=0 decision=OK flags=NONE
+account=3 epoch=4 through=24 grossUSD=997200.000000 mtmUSD=4400.000000 activeTrades=1 decision=OK flags=NONE
+account=4 epoch=4 through=24 grossUSD=0.000000 mtmUSD=0.000000 activeTrades=0 decision=OK flags=NONE
+group=1 members=2 sumAccountGrossUSD=1944900.000000 mtmUSD=4500.000000
+group=2 members=2 sumAccountGrossUSD=997200.000000 mtmUSD=4400.000000
+elapsed_us=407 messages=193 queue_full=0 queue_high_water=4 source_duplicates=0 out_of_order=0 business_duplicates=2 stale_business_versions=1 conflicts=0

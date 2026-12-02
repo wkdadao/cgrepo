@@ -1,0 +1,9 @@
+Replay comparison: single / dual / split MATCH
+layout=single partitions=2 capacity=1 budget=1
+account=1 epoch=4 through=24 grossUSD=1944900.000000 mtmUSD=4500.000000 activeTrades=2 decision=BREACH flags=GROSS_BREACH
+account=2 epoch=4 through=24 grossUSD=0.000000 mtmUSD=0.000000 activeTrades=0 decision=OK flags=NONE
+account=3 epoch=4 through=24 grossUSD=997200.000000 mtmUSD=4400.000000 activeTrades=1 decision=OK flags=NONE
+account=4 epoch=4 through=24 grossUSD=0.000000 mtmUSD=0.000000 activeTrades=0 decision=OK flags=NONE
+group=1 members=2 sumAccountGrossUSD=1944900.000000 mtmUSD=4500.000000
+group=2 members=2 sumAccountGrossUSD=997200.000000 mtmUSD=4400.000000
+elapsed_us=739 messages=223 queue_full=2481 queue_high_water=1 source_duplicates=1 out_of_order=1 business_duplicates=2 stale_business_versions=1 conflicts=0
