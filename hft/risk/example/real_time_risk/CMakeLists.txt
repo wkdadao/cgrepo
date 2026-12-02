@@ -1,8 +1,0 @@
-cmake_minimum_required(VERSION 3.16)
-project(real_time_risk LANGUAGES CXX)
-find_package(Threads REQUIRED)
-add_executable(real_time_risk main.cpp)
-target_compile_features(real_time_risk PRIVATE cxx_std_20)
-target_link_libraries(real_time_risk PRIVATE Threads::Threads)
-enable_testing()
-add_test(NAME risk_scenario COMMAND real_time_risk)
