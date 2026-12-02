@@ -19,6 +19,8 @@
 - 每个 run() 有界地 Drain 输入、更新状态、执行 Ready Work；不因某个依赖未就绪而阻塞执行器。
 - 对可合并的派生状态采用 Opportunistic Batching / Natural Conflation；不可丢弃的交易事件仍逐条执行必要状态转换。
 
+- Subscription 使用 Cold-path Planning + Forward Control Event Propagation；运行时不需要反向业务 Pipeline。
+
 本文是对前一份 Stage-Multiplexed Pipeline 设计的扩展，而不是替代。代码均为接口级 C++ 伪代码，性能数据为示例而非实测。
 
 ## 2. 逻辑模型和关键映射
@@ -387,7 +389,329 @@ deployment:
 
 这是示例配置，不是固定线程数或已验证的风险业务语义。如果 D3 长尾影响 D1，可以将 D3 迁移至 Pipeline C，或隔离热点 Shard。第一版建议静态配置，重启生效。运行时迁移必须定义 Routing Epoch、Drain Boundary、State Transfer、Fencing 和 In-flight Message 处理。
 
-## 11. Correctness Invariants
+## 11. Subscription-driven Execution：冷路径规划，正向订阅与取消订阅
+
+### 11.1 设计约束与核心原则
+
+本模型的业务 Pipeline **只支持正向传播**。Subscribe 和 Unsubscribe 均从 Ingress 进入，通过预规划的相关 Stage / Partition 向 Publisher 传播，不要求增加反向业务 Pipeline。
+
+**Backward Planning, Forward Execution.**
+
+- Cold Path 从目标订阅反向分析依赖，生成正向 Control Event Plan。
+- Hot Path 不重新遍历依赖图，只由对应的 Single Writer 安装/移除 Demand、Route、初始化状态，并转发控制事件。
+- 正常 Data Event 使用已编译的本地 Routing Table；订阅规划不进入每条行情的关键路径。
+- 控制事件只经过相关 Dimension / Partition；D3 与 D1 共用 Pipeline A，不代表 D3 必须参与 D1 -> D2 的订阅。
+- 不新增全局 Barrier；Fan-in 仅等待当前订阅所需的输入或关闭 Marker。
+- 独立 ACK / Completion Channel 可以用于通知、资源回收，但不是反向业务 Pipeline，也不承担反向 Unsubscribe 的职责。
+
+~~~text
+Cold Path:
+  Client Subscription Request
+       -> Backward dependency analysis
+       -> Compile immutable forward plan
+
+Data Plane:
+  Source / Ingress
+       -> Pipeline A[D1, D3] (only relevant D1 shards)
+       -> Pipeline B[D2]
+       -> Publisher
+       -> Client
+
+  Data, Subscribe, Unsubscribe, Snapshot, Watermark:
+       all propagate forward
+~~~
+
+订阅的基本假设是可共享的 Pricing / Derived State。权威 Order State、Trade Capture、Hard Risk Reservation、必要的 Market Data Book 等是否继续维护，由独立的业务需求决定，不能因 Client Demand 为零而自动停止。
+
+### 11.2 三种 Graph 与 Cold-path Compilation
+
+| Graph | 职责 |
+| --- | --- |
+| Business Dependency Graph | 定义可能存在的 Dimension / Key 依赖 |
+| Active Subscription Graph | 当前实际生效或计划生效的需求及共享依赖 |
+| Runtime Execution / Routing Graph | 已编译到具体 Pipeline、parallelIndex、Route 的执行关系 |
+
+Cold Path 可以执行 HashMap / Graph Traversal、Key Expansion、Dependency Deduplication、Partition Mapping、Selective Fan-out、容量规划等操作。相同的中间计算应按完整业务语义的 State Key 共享，而不只是按 Instrument 共享：例如不同曲线、Pricing 参数、Client entitlement 或模型配置可能要求不同 State Key。
+
+编译结果是有向无环 Plan（可能存在多个 Root、Fan-out、Fan-in），不是单个线性的 step_index。每个 Step 描述其本地操作、预期输入 Edge、后继 Step 与 Route。Plan 不包含可变业务状态。
+
+~~~cpp
+struct SubscriptionToken {
+    uint64_t id;
+    uint64_t generation;
+};
+
+struct SubscriptionStep {
+    StepId id;
+    PipelineId pipeline;
+    uint32_t parallel_index;
+    DimensionId dimension;
+    StateKey key;
+
+    DemandId demand;
+    RouteId route;
+    // Precompiled lists of incoming edges and successor steps.
+    Span<const EdgeId> expected_inputs;
+    Span<const StepId> successors;
+};
+
+struct SubscriptionPlan {
+    SubscriptionToken token;
+    uint64_t routing_epoch;
+    PlanId id;
+    Span<const SubscriptionStep> steps;
+    Span<const StepId> roots;
+};
+
+enum class ControlKind {
+    Subscribe, Unsubscribe
+};
+
+struct ControlEvent {
+    ControlKind kind;
+    SubscriptionToken token;
+    uint64_t routing_epoch;
+    PlanHandle plan;
+    StepId step;
+    EdgeId incoming_edge;
+    OperationId operation_id;
+};
+~~~
+
+上述为接口级伪代码。PlanHandle 需具有生命周期/Generation 保护；跨进程不能直接使用任意进程内指针。Plan 及其 Span 指向的存储在所有控制消息完成之前不可释放。
+
+Cold Path 可以生成 Add/Remove Demand Delta，但其观察到的需求计数不一定是实际生效状态（可能存在在途 Subscribe）。是否激活/停止某个计算，最终由拥有该 State 的 Single Writer 根据实际 Demand 集合决定。
+
+取消订阅优先复用已安装关系的 Plan / DemandId / RouteId；如果拓扑已改变，需要根据当前实际安装记录和 Routing Epoch 生成兼容的清理计划，不能盲目按新的拓扑删除旧关系。
+
+### 11.3 Shared Demand、Route Reference 与 Subscription Lifecycle
+
+例如 Client A、B 都需要 EUR/USD Fair Value：
+
+~~~text
+Market Data -> D1: shared Fair Value
+                  |             |
+                  v             v
+              D2: A price   D2: B price
+                  |             |
+              Publisher A   Publisher B
+~~~
+
+区分三类状态：
+
+| State | 职责 |
+| --- | --- |
+| Demand Set / Count | 当前有多少有效计算需求，是否需要维护某个派生 State |
+| Route Owner Set / Count | 某个实际输出 Edge 是否仍被任何有效需求使用 |
+| Subscription Lifecycle | 某个 SubscriptionToken 的初始化、激活、取消状态 |
+
+优先使用可去重的稳定 DemandId / Route owner identity，计数由有效集合变化得出，不直接对每条收到的 Event ++/--。共享关系可按逻辑依赖 Edge 建模，并维护实际消费者的贡献；同一消费者通过 Diamond 到达同一共享节点时不能错误重复计数或提前删除。
+
+| Transition | Local Action |
+| --- | --- |
+| Demand 0 -> 1 | Activate / initialize derived state |
+| Demand N -> N+1 | Reuse active computation |
+| Demand N -> N-1, N > 1 | Remove corresponding demand; keep shared calculation |
+| Demand 1 -> 0 | Stop unnecessary calculation, subject to other business requirements |
+| Route owners 1 -> 0 | Detach physical data route after defined output boundary |
+
+**Demand Count 不为零不意味着可以停止 Unsubscribe 的控制传播。** 某个共享节点仍需计算，也必须沿该订阅的预编译控制路径通知其下游清理对应关系。
+
+### 11.4 Forward Subscribe：Install、Snapshot、Ready、Publish
+
+建议第一版使用 In-band Control Events，同一相关 Edge 上通过 FIFO 通道传输控制和数据。
+
+每个本地 State Owner 收到 Subscribe：
+
+1. 校验 Routing Epoch、Subscription Generation、OperationId，幂等安装本地 Demand / Route。
+2. 在 Single Writer 的有序执行上下文中确定初始 State Version / Snapshot Boundary。
+3. 先向下一 Step 发布 Subscribe / Prepare Marker，再发送该关系的 Initial Snapshot / Data；禁止新订阅的 Delta 越过它的初始化边界。
+4. 若本地依赖尚未 Ready，保留 Initializing 状态，不阻塞 Executor；处理其他 Ready Work。
+5. 依赖有效时计算并发送 Initial Result，携带必要的 Version / Validity；随后进入 Live。
+6. Publisher 在当前 Generation 的必要依赖均 Ready 后才对 Client 发布。
+
+~~~text
+Per new logical edge:
+  Subscribe(g)
+    -> InitialSnapshot(g, version = V)
+    -> Update(version > V)
+    -> ...
+~~~
+
+对于已有共享 Data Edge，可能不需要重复复制整个 Snapshot。新 Demand 可以复用已验证的本地 State；若接收者未初始化，仍需明确的 Snapshot + Delta 或等价恢复协议。共享 Data 不必携带每个 Client 的 Generation，但订阅专属控制与输出必须可识别生命周期。
+
+Snapshot 的获取、安装输出 Route 和确定发布顺序必须具有一致边界。例如从 V105 初始化时不能遗漏已发生的 V106。Queue Full 时保留 Pending Publication，不能让后续 Delta 先于 Snapshot；或者对允许 Latest-value 的完整状态使用有明确版本语义的合并协议。
+
+外部 Source 如果需要动态市场订阅，先启动/复用 Source Subscription，等待有效 Snapshot / Recovery；不能把请求已发送等同于初始化完成。
+
+多分支 Fan-in 可复用第 6、7 节的 Readiness Policy：Expected Input Mask、Ready Mask、Version Vector、Watermark、Freshness。只等待该订阅需要的边；Ready Mask 本身不保证业务版本一致。
+
+### 11.5 Forward Unsubscribe：默认方案
+
+**不引入反向业务流。** Unsubscribe 从相同 Ingress 按原有订阅的控制 Plan 正向传播。
+
+~~~text
+Cold Path
+    -> Source: remove local demand
+    -> Pipeline A: detach relevant demand / route
+    -> Pipeline B: remove D2 subscription
+    -> Publisher: close generation
+    -> Completion notification
+~~~
+
+每个 Step 的基本动作：
+
+1. 校验 Token / Routing Epoch；幂等移除该订阅贡献的 Demand 和 Route ownership。
+2. 对已经不再需要的输出停止生成新数据；其他订阅共享的计算和 Route 继续运行。
+3. 对该订阅相关的 Pending Output 执行明确的 Drain 或 Cancel 策略。
+4. 按预编译的后继 Step 转发 Unsubscribe Marker，**独立于正常 Data Route 是否还存在**。
+5. 在途引用释放之后才能回收本地对象。
+
+~~~cpp
+void on_unsubscribe(Context& ctx, const ControlEvent& ev) {
+    if (!ctx.lifecycle.accept_unsubscribe(ev))
+        return;  // Duplicate or obsolete operation; handle completion idempotently.
+
+    ctx.demands.remove(ev);
+    ctx.routes.remove_owner(ev);
+    ctx.stop_calculation_if_unused(ev);
+
+    // Persistent local pending work, not blocking the executor:
+    // drain/cancel appropriate pending publications, then forward the
+    // control marker using its compiled successor path.
+    ctx.pending_controls.enqueue(ev);
+}
+~~~
+
+这只是逻辑示意；真正实现必须保留已执行的本地状态变更及待转发进度，避免 Queue Full 或重投导致重复删除/丢失 Marker。预先捕获 Control Plan / successor routes，不能删除正常路由后再试图通过已删除的路由传播 Unsubscribe。
+
+### 11.6 Unsubscribe 作为 Drain Marker / Fence
+
+若业务需要 graceful drain，在同一 Edge 的有序发布中：
+
+~~~text
+... Data101(g), Data102(g), Data103(g)
+    -> Unsubscribe(g, cut=103)
+    -> no further subscription-specific data for g
+~~~
+
+成立的条件是：
+
+- 上游已经停止为 g 创建新输出，并处理完此前可能产生 g 输出的计算、异步任务和 Pending Publication；
+- 控制 Marker 和此前需交付的数据在同一个 FIFO 顺序中，或有等价的 Sequence Fence；
+- 下游在宣布 Drain 完成前，已处理或按策略取消 Marker 之前的本地任务、Buffer 及派生输出；
+- Marker 只覆盖其定义的 Edge / Generation，不能证明其他 Queue 已经 Drain；
+- 如果物理 Data Edge 仍被其他订阅共享，它可以继续发送共享数据；禁止的是已关闭 g 的专属输出，而非整个共享流。
+
+在多个 Producer 的 Fan-in，Unsubscribe 的完成是一个局部 Join，而不是收到任意一个 Marker 就完成。
+
+~~~text
+Root / Branch X -> ... -> Close(g, edge=X, cut=Xp) --+
+                                                      +--> Join --> Publisher
+Root / Branch Y -> ... -> Close(g, edge=Y, cut=Yp) --+
+~~~
+
+使用 Plan 中 Expected Edge Set / Completion Mask，记录各 Edge 的 cutoff position；每个 Edge 到达且本地处理满足截止边界，才能标记完成。第一个 Marker 可以使该订阅进入 Closing 状态；graceful drain 仍需保留其余必要状态直至所有相关边完成。Cancel 模式则可拒绝旧输出，但仍须处理在途引用与完成通知。
+
+不需要在全系统引入公共 Sequence。如果要求所有独立 Root 在同一个业务时间截面取消，则需要额外一致性协议；各 Edge 的 FIFO Marker 不自动形成全局原子截止点。
+
+### 11.7 Publisher Close 策略
+
+| Policy | 行为 | Trade-off |
+| --- | --- | --- |
+| Full Forward Close（默认） | Unsubscribe 到达 Publisher 后关闭 g，按合同处理先前输出 | 简单、有序，但受各 Stage backlog 影响 |
+| Publisher Fast Close + Forward Cleanup（可选） | Cold Path 经已有独立控制入口先关闭 Publisher 的 g；正常 Plan 仍正向清理 | 停止输出更快，但需要额外控制入口及明确 Generation/Fence |
+
+当前假设业务 Pipeline 只支持正向，因此默认采用第一种。第二种只有在已有合适的 Publisher Control Channel 且业务确实要求快速停止时才考虑；不能假定框架已经支持。
+
+区分本地 Publisher 不再 enqueue 新输出、Network Queue Drain、Client 可观察的 Unsubscribe ACK。若合同要求 ACK 后 Client 不再收到旧数据，需要传输协议提供有序 ACK/Data（或 Client Generation filtering / 等价机制）。无法撤回已在网络中传输的数据。
+
+### 11.8 Generation、幂等性和生命周期
+
+~~~text
+Subscribe(id=7, gen=1)
+Unsubscribe(id=7, gen=1)
+Subscribe(id=7, gen=2)
+Late Unsubscribe/Snapshot/Data(gen=1) -> must not affect gen=2
+~~~
+
+每个 State Owner 按具体 Token / Demand identity 操作。使用单调 Generation、OperationId 和必要的 Tombstone / High-watermark 防止旧事件重新激活已关闭订阅。重复事件不重复修改计数；如果首次处理已完成但 ACK 丢失，应支持幂等完成或重发尚未完成的转发。
+
+Generation 不能替代 Routing Epoch 或 State Version。共享 State 的更新依旧使用自身 Version；不能因为 Client A 的旧 Generation 而丢弃 Client B 需要的共享行情。
+
+~~~text
+Requested -> Installing -> Initializing -> Active
+                |              |            |
+                +--------------+------------+
+                               v
+                            Closing
+                               |
+                   Local demand detached
+                               |
+                            Drained
+                               |
+                          Reclaimable
+~~~
+
+Unsubscribe 可以发生在 Installing / Initializing 期间；应记录取消意图，使迟到的 Snapshot、Subscribe 或 Ready 不会重新激活该 Generation。若控制操作部分安装后失败，Cold Path 可基于同一 Token 和实际已安装关系执行正向补偿清理。不要假设跨 Pipeline 的 Subscribe 是原子事务。
+
+Logical Close、各 Step 的 Cleanup Complete、Publisher ACK、Memory Reclamation 分别定义。完成通知可以通过独立 ACK Channel、Reverse SPSC ACK 或其他现有机制返回 Planner，但无需反向传播业务控制事件。Plan、Route、Payload 和 State 的回收遵守第 9 节的 Lifetime Contract；超时本身不是释放仍被引用内存的依据。
+
+Recovery 时需要定义 Subscription Desired State 的权威来源（例如 Session Registry / Journal / Client Resubscribe），以及重放或重建本地 Installed State 的规则。新 Routing Epoch 下重新初始化，禁止旧 Epoch 的控制或数据覆盖新状态。断线 Session 的清理同样可以生成正向 Unsubscribe Plan。
+
+### 11.9 Natural Batching 与 Control Event Ordering
+
+Subscription 也可利用 Local Cycle 减少计算：
+
+~~~text
+Data101 -> Subscribe A -> Data102 -> Subscribe B -> Data103
+~~~
+
+若订阅合同是 latest valid state，且 A/B 使用同一业务 State Key，Single Writer 可以按必要顺序应用输入与订阅变化，然后对该 Dirty Key 只计算一次，以 V103 分别初始化 A/B，不必每次 Subscribe 强制重算。
+
+但不能把所有控制事件无条件移到所有 Data Event 之后或之前：
+
+- 精确 Subscribe-as-of、完整事件订阅、严格 Unsubscribe Drain：控制事件是 Local Batch Boundary。
+- 可以 Conflate 的是派生计算或明确可覆盖的完整状态，不是任意删除 Subscription Lifecycle Transition。
+- Subscribe 后紧接 Unsubscribe，如果对外没有中间输出或确认义务，可按明确合同优化；否则需保留所要求的可观察事件。
+- 无 Demand 时可跳过派生计算，但重用未持续维护的 State 前必须重新初始化或校验其有效性。
+
+建议实现中将控制事件交给和业务 State 相同的 LP，以 bounded run() 执行。In-band 是默认；独立 Control Queue 只能在存在明确 Data Position / Sequence Fence 时保证跨通道顺序，不能靠控制优先级替代。
+
+### 11.10 Hot Path Routing 与 Benchmark
+
+~~~cpp
+void on_data(const Data& data) {
+    const auto& routes = local_routes.lookup(data.key);
+    for (const auto& route : routes) {
+        // Route contains target LP / parallelIndex / dimension mask.
+        publish_or_record_pending(route, data);
+    }
+}
+~~~
+
+正常数据路径只读取 Single-writer-owned Routing Table，尽可能使用 Dense Key Index、预分配 Route List、合并相同目的地的 Dimension Mask。共享 Payload 的实际读者集合随路由变化时，必须在发布时确定该 Payload 的 Lifetime Ownership，而不是事后使用最新 Subscription Count 回收旧对象。
+
+控制路径仍占用 Executor 和 Queue 资源。大量 Subscribe/Unsubscribe（开盘、Client 重连）需要预算、公平性、容量及失败策略，不应阻塞全部 Pricing。
+
+建议额外验证：
+
+| Scenario / Metric | Expected Property |
+| --- | --- |
+| 多 Client 共享一个 D1，逐个取消 | 最后一个真实 Demand 退出才停止计算；其他 Client 不受影响 |
+| Diamond、多 Root 及不同 FIFO Edge | 不遗漏、不重复计算 Demand；完整 Drain 等待必要分支 |
+| Subscribe during live burst | Snapshot-to-Live 无未解释 Gap，满足初始状态语义 |
+| Unsubscribe + immediate resubscribe | 旧 Generation 不影响新 Generation |
+| Queue Full / partial fan-out / duplicate control | 无静默丢失、重复计数或提前完成 |
+| Cancel while initializing / recovering | 迟到的 Ready 不会复活订阅 |
+| Subscription churn / slow consumer | bounded memory；正常 Pricing p99.9 可控 |
+| Time to First Valid Quote | 请求到首次有效输出的延迟 |
+| Time to Publisher Close / Cleanup Complete | 区分外部停止与内部清理 |
+| Idle calculation count / routing fan-out | 验证 Demand-driven 实际减少的无效工作 |
+
+**最终选择：Cold-path Subscription Planning + Forward Control Event Propagation + Local Demand Tracking。** 反向的是规划，不是运行时取消订阅；业务状态、订阅状态及本地路由仍归 Single Writer 管理。
+
+## 12. Correctness Invariants
 
 1. 每个权威 (Dimension, State Key) 任一时刻只有一个有效 Writer；多源输入的必要业务顺序由明确协议定义。
 2. 路由不能静默遗漏、重复应用必要业务操作；重投需要可识别的 Event ID。
@@ -399,8 +723,11 @@ deployment:
 8. Conflation 不破坏状态机语义、风险约束与必要 Side Effects。
 9. 所有 Work Queue / Pending Join / Memory Pool / Replay Backlog 都需要有界容量及明确的过载策略。
 10. Deployment 改变不得破坏业务不变量；若需要精确输出重现，还须固定或记录影响结果的 Batch / Ordering 行为。
+11. Subscribe / Unsubscribe 均正向执行；本地 Demand / Route ownership 幂等更新，控制传播不能依赖已被删除的数据路由。
+12. 新订阅在 Snapshot / Dependency Ready 后才能激活；旧 Generation 的消息不可改变新订阅。
+13. Unsubscribe Marker 仅证明指定 Edge 的完成边界；Publisher Close、Fan-in Drain 与 Memory Reclamation 必须分别确认。
 
-## 12. Benchmark Plan
+## 13. Benchmark Plan
 
 对相同输入序列、业务正确性、硬件与 Core 预算，比较：
 
@@ -432,7 +759,7 @@ deployment:
 
 用 Open-loop 输入或等效方法避免 Coordinated Omission；比较相同业务输出语义，不能把少算必要业务操作当作性能改善。
 
-## 13. 总结
+## 14. 总结
 
 这个模型不是简单的 Thread Pool，也不是传统的每个 Stage 固定一个线程的 Pipeline。它是一种 **Multi-dimensional, Single-writer, Locally Batched, Dependency-driven Dataflow Architecture**：
 
@@ -441,7 +768,8 @@ deployment:
 - 真实依赖才建立 Edge / Join / Version Barrier；
 - 通过 Local Cycle 自然收集输入、Dirty Calculation 和 Conflation；
 - 使用其他 Ready Work 隐藏可避免的依赖等待；
-- 通过 Deployment Configuration 调整 Fusion、Isolation 和资源配比。
+- 通过 Deployment Configuration 调整 Fusion、Isolation 和资源配比；
+- Cold Path 反向编译 Subscription Plan，Subscribe / Unsubscribe 均沿业务 Pipeline 正向执行；共享 Demand、Selective Routing 与局部初始化/Drain 减少无效计算。
 
 **Partition by ownership, route by dimension, schedule by workload, synchronize by dependency.**
 
