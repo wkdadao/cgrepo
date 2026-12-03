@@ -208,8 +208,230 @@ Consistency != Correctness != Compliance。
 
 > Port-based active-passive uses the operating system as a local arbiter for service ownership. It is lightweight and can keep replication off the critical path, but its consistency and recovery guarantees depend on the implementation. Aeron Cluster establishes consensus on an ordered replicated log and protects committed history under its failure model. I would use lightweight HA for reconstructible latency-sensitive state and reserve consensus or equivalent durable transaction mechanisms for authoritative state that requires agreement. External side effects still require fencing and idempotency.
 
+## 15. Follower implementation: state transitions vs side effects
+
+Aeron Cluster 的 Leader/Follower 运行相同 ClusteredService，消费已提交日志。执行到同一 log position 时，业务状态应等价。Follower 并非功能被削减的 Leader，而是完整状态机，但没有未经协调执行外部业务操作的权限。
+
+Aeron Java ClientSession.offer() 在 Follower 上模拟成功（MOCKED_OFFER），不真正发送 client egress。不要用真实 offer position 或本地发送结果改变复制状态。普通 socket、数据库写入、外部 Risk RPC 不受此机制自动保护。
+
+定义确定性转换 F(state, committedCommand) -> (newState, effectIntents)。所有副本生成相同的 state 和 effect intent；只有获得有效 ownership 的 executor 执行 effect。Role change 仅控制本地资源及输出权限，不直接改变 replicated business state。
+
+```mermaid
+flowchart TD
+    A[Committed command] --> B[Deterministic state machine]
+    B --> C[Replicated business state]
+    B --> D[Replicated pending outbox]
+    D --> E[Fenced effect executor]
+    E --> F[External service]
+    F --> G[Result enters authoritative log]
+    G --> B
+```
+
+对于 indicative price 等可覆盖的输出，可以采用 role-aware publisher / null publisher。对于订单、booking、risk reservation 等关键副作用，采用 durable intent + fenced executor + result feedback。
+
+仅检查 isLeader() 不足以防止旧 Leader 在 pause 后继续发单。Fencing 必须在真正执行边界被强制实施，epoch 必须来自可信仲裁者。若外部系统不支持 token，则需要独占 session、连接隔离或等效措施。
+
+故障窗口：
+- Intent 已提交、尚未执行：接管后恢复 pending intent。
+- 外部操作已执行、结果尚未记录：状态未知，查询或使用稳定 ID 幂等重试，不盲目重发。
+- Result 已提交：所有副本应用相同结果，完成 pending intent。
+
+Outbox 保护操作意图，不自动提供外部 exactly-once。恢复时应保留 dedup state、pending RPC、pending timer、pending output 与业务状态的同一一致性检查点。
+
+## 16. Local Timer vs Cluster Timer
+
+Local timer 可以用于监控、性能统计、网络 timeout、资源清理和受控 adapter retry，但不能独立决定复制业务状态。PTP 同步不保证不同节点的 timer 与业务消息执行顺序一致。
+
+Aeron Cluster timer 的基本流程：
+1. 所有 ClusteredService 在处理共同输入时，使用相同 correlation ID 和 cluster timestamp 推导 deadline，并调用 scheduleTimer；取消同理。
+2. 各服务通过本地 IPC 向本地 Consensus Module 注册。注册由已提交输入确定性推导，通常不需要独立一次 quorum commit。
+3. Leader 的 Consensus Module 主动轮询业务 timer，产生 timer expiration log event。
+4. Timer event 经提交后，所有副本通过 onTimerEvent 按共同顺序处理。
+5. Failover 时恢复 pending timer，新的 Leader 继续负责到期事件。Consensus Module snapshot 与 replay 支持 timer 恢复。
+
+```java
+// Conceptual example; assumes milliseconds as cluster time unit.
+long deadline = timestamp + 5000;
+while (!cluster.scheduleTimer(timerId, deadline)) {
+    cluster.idleStrategy().idle();
+}
+// All replicas call this; do not guard registration with isLeader().
+```
+
+Timer 不是硬实时保证；backpressure、election、积压可造成延迟。取消与到期之间可能竞争，callback 必须校验当前业务状态及 timer identity/generation。不要在不允许调度的 lifecycle callback 中注册。订单 timeout 不等于外部交易失败，也不意味着可直接释放风险额度。
+
+## 17. External Risk Checker integration
+
+如果 Leader/Follower 分别调用远程 Risk Checker，即使只读 RPC 也可能得到不同版本、不同 timeout 或不同 decision；CheckAndReserve 还可能重复预占。
+
+| 方案 | 流程 | Trade-off |
+|---|---|---|
+| External adapter | Commit order intent -> RPC -> commit result | 两个提交边界及 RPC；模块独立 |
+| Embedded risk | 同一状态机内 check/reserve/OMS update | 减少协调；状态和部署耦合 |
+| Replicated risk data + quota | 风险更新进入共同日志，本地检查和预占独占额度 | 快速；需要安全额度迁移及 freshness |
+| Risk before OMS | 权威 risk service 预占，再提交带 token 的 order | 简化 OMS；存在 orphan reservation 窗口 |
+
+第一种方案中，所有副本先建立 PENDING_RISK 和 pending request；受控 adapter 执行 RPC；RiskCheckResult 通过 cluster ingress 进入共同日志，所有副本应用相同 decision。不能让 Leader 根据私有 RPC response 直接修改业务状态。
+
+```mermaid
+stateDiagram-v2
+    [*] --> PendingRisk
+    PendingRisk --> Accepted: Committed acceptance
+    PendingRisk --> Rejected: Committed rejection
+    PendingRisk --> Unknown: Committed timeout
+    Unknown --> Accepted: Confirm reservation and order still valid
+    Unknown --> Rejected: Confirm no reservation
+    Unknown --> Cancelled: Release confirmed
+```
+
+Timeout 可能是 reservation 成功但 response 丢失。使用稳定 request ID、查询 reservation、幂等 release，并记录反馈。迟到 accepted result 不能简单丢弃；若订单已终止，需要恢复或释放对应额度。Reservation token 必须绑定订单、账户、数量、有效状态及身份。
+
+复制风险 read model 不等于拥有 reservation authority。两个独立 OMS 都看到 3M available 并各预占 2M，会突破全局限制。可加性额度可用 escrow/quota；复杂风险需其他一致性机制。
+
+## 18. Active-Passive + Fast Replay: RPO vs RTO
+
+RPO 是允许的数据损失目标，RTO 是允许的恢复时间目标。Fast replay 主要降低 RTO；权威日志可靠性决定 RPO。
+
+假设 master 已确认 1,000,000 条，可靠日志完整保存，而 passive 只应用 990,000 条：可以恢复全部已确认历史，只需补齐 10,000 条。如果唯一可恢复日志只到 999,000，且 master 日志永久丢失，则再快的 replay 也不能恢复后 1,000 条。
+
+持续有 live input 时，理想 catch-up time = backlog / (replay rate - live rate)，要求 replay rate > live rate。该估算不含检测故障、选举、加载 snapshot、fencing 和 client reconnect。
+
+Active-Passive 可以具有与 Aeron Cluster 等价的业务恢复保证，前提是权威历史、commit semantics、可靠存储、故障域、ownership/fencing、确定性恢复等满足相同故障模型。不能仅凭快速 replay 声称 RPO=0。
+
+如果 upstream 已经提供可靠有序日志，业务服务不一定需要再执行一次 Raft。可采用 shared authoritative sequencer + 多个 Active-Passive consumer；新的业务决定仍需要提交为权威事件。共享输入本身不解决跨服务事务。
+
+## 19. Master-driven event journal
+
+Master 将全部影响恢复的输入与非确定性事件记录到有序 journal，Slave replay，而不是重复执行外部 RPC、历史 timer 或外部订单操作。
+
+| Event | 示例 |
+|---|---|
+| Input | NewOrder, MarketData, ConfigUpdate |
+| Timer lifecycle | Schedule, Cancel, Expire |
+| RPC lifecycle | Request intent, Result |
+| Decision / state delta | RiskDecision, OrderAccepted |
+| Output intent | SendOrderIntent |
+| External confirmation | ExecutionReport |
+| Ownership | EpochChange |
+
+可以选择 input logging（要求确定性逻辑）、decision logging 或 state-delta logging（要求决策/变化足以完整恢复状态）。不要同时重新计算并重复应用同一状态变化。多 pipeline 完成顺序如果影响权威状态，应记录权威提交顺序。
+
+关键 output 应先 durable commit intent，再执行外部操作（WAL），再记录结果。发送后才写日志会留下无法追踪副作用的窗口；WAL 也不能消除 send 后、确认前的未知结果窗口。
+
+建议区分以下 progress：
+- masterLogSeq：已追加日志的最高连续位置。
+- recoverableCommitSeq：在指定故障模型下可恢复的权威提交位置。
+- slaveAppliedSeq：Slave 已应用的位置。
+- acknowledgedSeq：已向客户端确认的连续位置（如果 ACK 可乱序，应记录对应请求集合，而非仅用标量）。
+
+若 slave 只应用 committed log，则 slaveAppliedSeq <= recoverableCommitSeq <= masterLogSeq。已确认操作全部受 recoverable commit 保护时，才能对这些操作承诺零数据损失。异步复制的潜在损失窗口约为 event rate × replication lag（恒定速率及主日志不可恢复的简化假设，不是严格上界）。
+
+Slave promotion 前需恢复 BusinessState、PendingTimers、PendingRPC、PendingEffects、DeduplicationState、AppliedPosition。Replay 期间不执行历史副作用；新 Master 接管 pending work 时先取得有效 fencing 权限并处理未知结果。
+
+不是所有行情、indicative price、metric 都需要同步持久化；但影响权威决定的相关输入、版本或决定必须可恢复。可靠复制权威历史，异步重建其余状态。
+
+## 20. LP Trading Flow: Single Authoritative Commit Point
+
+### 已知业务描述
+
+LP client 发送 FIX 35=D（NewOrderSingle），Gateway 转发到 Trade Capture，Trade Capture 将交易提交到 DB，再返回业务结果。故障时 client 可能超时，使用 35=H（OrderStatusRequest）查询数据库中的订单状态。正常回复通常为 35=8（ExecutionReport），具体 FIX profile 由双方约定。
+
+这是一种 Single Authoritative Commit Point + Client-driven Outcome Recovery，也体现 End-to-End Reliability、Single Source of Truth、Minimal Consistency Boundary。
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as FIX Gateway
+    participant T as Trade Capture
+    participant D as Authoritative DB
+    C->>G: 35=D
+    G->>T: Order request
+    T->>D: Atomic trade transaction
+    D-->>T: Commit success
+    T-->>G: Trade result
+    G-->>C: 35=8
+    Note over C,D: If response missing, outcome is unknown
+    C->>G: 35=H
+    G->>T: Status query
+    T->>D: Read authoritative status
+    D-->>T: Order/trade state
+    T-->>C: Order status via gateway
+```
+
+假设 DB commit 是 LP 客户成交的唯一权威决定点，之前没有不可逆的客户成交，最终成交确认仅在可靠提交之后产生。在满足适当隔离、唯一性、读取语义的条件下，该 commit 可以作为业务操作的 linearization point。
+
+| Failure | Client observation | Recovery |
+|---|---|---|
+| Before commit | Timeout | Query; original request may still be in flight |
+| During commit | Timeout / unknown outcome | Query authoritative DB; handle ambiguous commit |
+| After commit before reply | Timeout | Query committed trade |
+| Lost execution report | Timeout | Status query / FIX session recovery |
+
+35=2 ResendRequest 恢复 FIX session messages；35=H 恢复 application order status，不一定重建原始 execution report 的所有细节，也不替代协议约定的 session recovery、审计或成交明细恢复。
+
+### Not Found is not a final rejection
+
+Client timeout 后查询 DB 未找到记录，只能说明查询时未观察到记录，不能证明原请求永远不会提交。可能仍在 queue、处理中、事务未完成，或查询副本落后。
+
+必须区分 Unknown / Pending / Filled / Rejected / Definitively Not Executed。最终未成交需要权威终止机制，例如交易提交时强制有效期约束，或与成交竞争同一原子业务身份的 durable rejection/tombstone。仅客户端本地 timeout 不能阻止晚到成交。
+
+### Idempotency and duplicate commit
+
+以稳定业务订单 ID 约束重复请求。数据库 unique constraint 可作为最终重复成交仲裁者，例如 (client identity, business scope, ClOrdID)，实际 scope 按 FIX bilateral contract 定义。
+
+Order/trade record 和必要的去重状态应在同一事务中提交。相同 ID 不同订单内容应视为冲突而非盲目返回成功。重复提交应恢复已存在的结果。Read replica 必须满足所需一致性；必要时读取权威节点。
+
+### Risk reservation is a separate stateful operation
+
+客户成交只有一个 DB commit，不代表整个 flow 没有其他状态改变。Risk check/reserve/commit/rollback RPC 可能存在独立状态。
+
+| DB authoritative outcome | Reservation recovery |
+|---|---|
+| Trade committed | Idempotently commit reservation / reconcile exposure |
+| Definitively not executed | Idempotently release reservation |
+| Unknown | Preserve or conservatively account for reservation and investigate |
+
+风险预占成功、DB 失败可能产生 orphan reservation；DB 成功、risk commit RPC 失败可能产生未转换 reservation。不得仅根据 timeout 释放额度。可以使用 DB transactional outbox（与 trade 原子写入）、可靠事件分发及 reconciliation 驱动 risk recovery；这属于建议，尚未确认现有实现。
+
+### LP vs external execution
+
+LP 自主成交时，内部 DB 可能是成交权威；DMA/agency execution 或外部 hedge 的事实可能首先在交易所或第三方产生，DB 只是记录。此时本地 not found 不代表外部没有成交，需要 intent journal、session recovery、drop copy、reconciliation 和幂等身份。
+
+### Why Aeron Cluster may be unnecessary in the middle
+
+如果 Trade Capture DB 已提供需要的 durability、transaction isolation、concurrency control 和 HA，Gateway 等中间环节不必重复建立独立 consensus boundary。可以用轻量 Active-Passive、低延迟 messaging、status query 和幂等恢复。中间环节仍需保证风险、身份、权限、审计、FIX session 等各自的不变量。
+
+应用层不一定需要 event sourcing；持久化最终权威业务结果可能足以恢复 client outcome。但合规审计可能要求额外保存原始订单、价格依据、决策及时间戳。
+
+## 21. Extended design review and interview answer
+
+- [ ] Follower/replay 是否禁止真实外部副作用，且恢复 pending work？
+- [ ] Timer scheduling、cancellation、expiry 是否具有确定性和恢复语义？
+- [ ] 第三方 RPC 结果是否通过权威日志/事务成为共同输入？
+- [ ] RPO 是否按已确认业务事实定义，RTO 是否包含完整 failover？
+- [ ] DB commit 和 execution report 的先后关系是否明确？
+- [ ] 35=H Not Found 是否会被误解为最终未成交？如何处理 late commit？
+- [ ] 订单身份唯一性、重复请求、未知事务结果是否被正确处理？
+- [ ] Risk reservation、hedging、审计记录的独立恢复是否覆盖？
+
+> In an LP trading flow, we can deliberately minimize the consistency boundary to a single authoritative Trade Capture database transaction. A lost response does not invalidate a committed trade. The client treats a timeout as an unknown outcome and queries the authoritative order status using FIX OrderStatusRequest. With durable commit, idempotent order identity, and proper handling of late commits and risk reservations, lightweight active-passive middleware can be sufficient. Consensus is necessary only where the required agreement is not already provided by another trusted boundary.
+
+## 22. Consolidated principles
+
+- Role may affect output, but must not affect replicated state transitions.
+- Time synchronization is not event ordering.
+- Fast replay improves RTO; reliable committed history protects RPO.
+- Replicate authoritative history reliably and reconstruct everything else cheaply.
+- Timeout means unknown outcome, not rejection.
+- Messages may be recoverable through business inquiry; authoritative facts must not disappear.
+- Minimize the atomic business boundary rather than making every distributed processing hop transactional.
+
+以上新增部分是架构分析和设计建议；未确认实际 DB HA/同步持久化配置、FIX 双边协议、去重键、订单有效期约束、risk reservation recovery、Slave 日志来源和跨机器 fencing，不能据此宣称实际生产系统已经实现 RPO=0 或 exactly-once。代码与图均为概念示例，未进行性能或编译验证。
+
 ## References
 
+- Aeron Cluster Timers: https://aeron.io/docs/aeron-cluster/cluster-timers/
+- FIX Trading Community standards: https://www.fixtrading.org/standards/
 - Aeron Cluster documentation: https://aeron.io/docs/aeron-cluster/
 - Aeron source and documentation: https://github.com/aeron-io/aeron
 - Raft paper: https://raft.github.io/raft.pdf
