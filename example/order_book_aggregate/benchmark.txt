@@ -1,0 +1,79 @@
+Correctness tests passed
+
+B=4 R=64 D<=32 K=10
+scalar linear: 125.98 ns/op, checksum=2375730
+unrolled 8: 185.334 ns/op, checksum=2375730
+heap: 421.308 ns/op, checksum=2375730
+AVX2 heads: 258.5 ns/op, checksum=2375730
+AVX2 merge tree (allocating): 842.23 ns/op, checksum=2375730
+dense scalar + top: 90.6308 ns/op, checksum=2375730
+dense AVX2 + top: 62.7082 ns/op, checksum=2375730
+incremental single + bitmap top: 22.1453 ns/op, checksum=2070300
+
+B=4 R=1024 D<=32 K=10
+scalar linear: 104.833 ns/op, checksum=1108932
+unrolled 8: 161.525 ns/op, checksum=1108932
+heap: 178.713 ns/op, checksum=1108932
+AVX2 heads: 237.406 ns/op, checksum=1108932
+AVX2 merge tree (allocating): 507.123 ns/op, checksum=1108932
+dense scalar + top: 1377.03 ns/op, checksum=1108932
+dense AVX2 + top: 1688.01 ns/op, checksum=1108932
+incremental single + bitmap top: 28.2955 ns/op, checksum=1668756
+
+B=8 R=64 D<=32 K=10
+scalar linear: 400.657 ns/op, checksum=4292490
+unrolled 8: 215.174 ns/op, checksum=4292490
+heap: 1233.24 ns/op, checksum=4292490
+AVX2 heads: 302.065 ns/op, checksum=4292490
+AVX2 merge tree (allocating): 2202.64 ns/op, checksum=4292490
+dense scalar + top: 125.986 ns/op, checksum=4292490
+dense AVX2 + top: 93.2535 ns/op, checksum=4292490
+incremental single + bitmap top: 28.3705 ns/op, checksum=1909500
+
+B=8 R=1024 D<=32 K=10
+scalar linear: 154.749 ns/op, checksum=1038403
+unrolled 8: 196.871 ns/op, checksum=1038403
+heap: 227.65 ns/op, checksum=1038403
+AVX2 heads: 223.934 ns/op, checksum=1038403
+AVX2 merge tree (allocating): 1172.07 ns/op, checksum=1038403
+dense scalar + top: 2992.68 ns/op, checksum=1038403
+dense AVX2 + top: 3057.39 ns/op, checksum=1038403
+incremental single + bitmap top: 28.4399 ns/op, checksum=181362
+
+B=16 R=64 D<=32 K=10
+scalar linear: 947.874 ns/op, checksum=8167279
+heap: 3685.97 ns/op, checksum=8167279
+AVX2 heads: 365.556 ns/op, checksum=8167279
+AVX2 merge tree (allocating): 3773.63 ns/op, checksum=8167279
+dense scalar + top: 185.393 ns/op, checksum=8167279
+dense AVX2 + top: 172.216 ns/op, checksum=8167279
+incremental single + bitmap top: 32.727 ns/op, checksum=8329796
+
+B=16 R=1024 D<=32 K=10
+scalar linear: 199.535 ns/op, checksum=1249270
+heap: 572.104 ns/op, checksum=1249270
+AVX2 heads: 256.585 ns/op, checksum=1249270
+AVX2 merge tree (allocating): 3620.24 ns/op, checksum=1249270
+dense scalar + top: 6024.23 ns/op, checksum=1249270
+dense AVX2 + top: 5477.15 ns/op, checksum=1249270
+incremental single + bitmap top: 27.7806 ns/op, checksum=1929600
+
+B=32 R=64 D<=32 K=10
+scalar linear: 1655.11 ns/op, checksum=16592338
+heap: 8706.76 ns/op, checksum=16592338
+AVX2 heads: 694.717 ns/op, checksum=16592338
+AVX2 merge tree (allocating): 8801.28 ns/op, checksum=16592338
+dense scalar + top: 567.512 ns/op, checksum=16592338
+dense AVX2 + top: 537.265 ns/op, checksum=16592338
+incremental single + bitmap top: 21.3697 ns/op, checksum=21227211
+
+B=32 R=1024 D<=32 K=10
+scalar linear: 459.7 ns/op, checksum=1800356
+heap: 1316.9 ns/op, checksum=1800356
+AVX2 heads: 306.342 ns/op, checksum=1800356
+AVX2 merge tree (allocating): 6818.28 ns/op, checksum=1800356
+dense scalar + top: 13778.7 ns/op, checksum=1800356
+dense AVX2 + top: 10870.9 ns/op, checksum=1800356
+incremental single + bitmap top: 21.4876 ns/op, checksum=1407000
+64 contiguous scalar updates + bitmap top: 131.84 ns/op, checksum=1829100
+64 contiguous AVX2 updates + bitmap top: 168.262 ns/op, checksum=1829100
