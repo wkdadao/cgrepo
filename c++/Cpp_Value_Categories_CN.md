@@ -87,7 +87,61 @@ void example() {
 - `std::move(s)` 是 xvalue。std::move 只做转换，绑定到引用形参本身也不会转移资源。
 - `std::move(t)` 保留 const，不能绑定到非 const 的 `std::string&&`。如果用它构造另一个 std::string，通常会调用拷贝构造。
 
-## 4. 用 decltype 验证
+## 4. 面试重点：为什么 decltype(b) 和 decltype((b)) 不同？
+
+### 4.1 先区分声明类型、表达式类型和值类别
+
+给定 `int&& b = 42;`，面试官问“b 是什么类型？”时，可以分三步回答。
+
+| 问题 | 答案 | 依据 |
+| --- | --- | --- |
+| b 的声明类型是什么？ | `int&&` | 它属于右值引用类型（Type Category），可用 `std::is_rvalue_reference_v<decltype(b)>` 检查 |
+| 在 `foo(b)` 中，实参表达式 b 的类型是什么？ | `int` | 表达式分析时，引用类型调整为被引用的类型 |
+| 这个实参的值类别（Value Category）是什么？ | lvalue | 这里直接用名字 b 指代它绑定的对象 |
+
+**括号没有改变 b 的值类别，改变的是 decltype 适用的规则。**
+
+- `decltype(b)` 对未加括号的普通变量名使用特殊规则，直接得到声明类型 `int&&`。
+- `decltype((b))` 的操作数是 `(b)`，按表达式规则推导。它是类型为 `int` 的左值，所以得到 `int&`。
+
+### 4.2 借助普通函数的引用绑定来理解
+
+先不看 decltype，试着判断下面四次调用各匹配哪个重载。
+
+```cpp
+#include <cstdio>
+#include <type_traits>
+#include <utility>
+
+void foo(int&)  { std::puts("int&"); }
+void foo(int&&) { std::puts("int&&"); }
+
+int main() {
+    int&& b = 42;
+    foo(b);
+    foo((b));
+    foo(std::move(b));
+    foo(42);
+
+    static_assert(std::is_same_v<decltype(b), int&&>);
+    static_assert(std::is_same_v<decltype((b)), int&>);
+    static_assert(std::is_same_v<decltype((std::move(b))), int&&>);
+    static_assert(std::is_same_v<decltype((42)), int>);
+}
+```
+
+| 实参 expr | 表达式类型 | 值类别 | foo 选中的形参类型 | `decltype((expr))` |
+| --- | --- | --- | --- | --- |
+| `b` | `int` | lvalue | `int&` | `int&` |
+| `(b)` | `int` | lvalue | `int&` | `int&` |
+| `std::move(b)` | `int` | xvalue | `int&&` | `int&&` |
+| `42` | `int` | prvalue | `int&&` | **`int`** |
+
+**为什么最后一行不同？** 这组重载只区分左值和右值。调用 `foo(42)` 时，纯右值会实质化为临时对象，供 `int&&` 绑定。调用 `foo(std::move(b))` 时，形参直接绑定到 b 所指的已有对象。
+
+`decltype((expr))` 不执行函数调用或引用绑定。它按表达式的值类别给出类型，因此仍能区分这两种右值。遇到 `foo(int&&)` 被选中的情况，还要再问一句：实参是指代对象的 xvalue，还是计算值或初始化对象的 prvalue？
+
+### 4.3 用 decltype 验证其他表达式
 
 对于这里的普通对象表达式，`decltype((expr))` 得到 `T&`、`T&&`、`T` 时分别对应 lvalue、xvalue、prvalue。额外的括号避开了未加括号的名字和成员访问的特殊规则。
 
@@ -131,6 +185,8 @@ decltype 的操作数不求值，这些检查不会修改 x，也不需要三个
 
 以下链接指向持续更新的 C++ 工作草案。本文示例按 C++17 解释。
 
+- [表达式类型 · expr.type](https://eel.is/c++draft/expr.type)
+- [引用初始化 · dcl.init.ref](https://eel.is/c++draft/dcl.init.ref)
 - [值类别 · basic.lval](https://eel.is/c++draft/basic.lval)
 - [临时对象实质化 · conv.rval](https://eel.is/c++draft/conv.rval)
 - [临时对象生命周期 · class.temporary](https://eel.is/c++draft/class.temporary)
