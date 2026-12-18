@@ -10,6 +10,7 @@
 
 - **面试前 3 分钟**　[中文口述](#answer) → [五种结果](#lab) → [英文回答与追问](#interview)
 - **看懂一条 call**　[翻译与编译](#compile) → [目标文件](#object) → [手算重定位](#link) → [动态绑定](#dynamic)
+- **看懂共享库**　[PIC 与 PIE](#pic-pie) → [GOT 与 PLT](#got-plt) → [dlopen 与线程阻塞](#dlopen) → [预测、预取与数据依赖](#pic-cost)
 - **看懂启动和退出**　[内核加载](#load) → [进入 main](#startup) → [构造与析构](#lifetime) → [CPU 执行](#cpu)
 - **低延迟场景**　[首次缺页与 OOM](#memory) → [首笔订单延迟](#latency) → [故障定位](#debug) → [一手资料](#references)
 
@@ -383,6 +384,8 @@ flowchart TD
     F --> G["运行库初始化与 main"]
 ```
 
+`PT_INTERP` 指向一段保存解释器路径的文件内容。这里的解释器就是动态链接器 `ld-linux-x86-64.so.2`，它自己也是一个有 `e_entry` 的 ELF 文件。内核把两者映射进**同一个进程**，首条用户态指令来自解释器的装载偏移加上**解释器自己的** `e_entry`。解释器完成启动工作后，把控制权交给主程序入口。两次跳转都不需要另起进程。
+
 内核在初始用户栈上提供 `argc`、`argv[]`、空指针、`envp[]`、空指针和辅助向量（auxiliary vector，auxv）等。动态链接器借助这些信息找到主程序和系统参数。
 
 | 辅助向量项 | 用途 |
@@ -401,6 +404,18 @@ LD_SHOW_AUXV=1 ./direct | grep -E 'AT_ENTRY|AT_BASE|AT_PAGESZ|AT_PHDR'
 ```
 
 一次运行中 `AT_ENTRY = 0x5629530bf080`，减去 `0x1080` 得到主程序装载偏移 `0x5629530be000`。同次运行的 `AT_BASE = 0x7f18b6eb5000` 属于解释器。下次运行数值可以改变。
+
+可在 GDB 中对照这两个入口。`starti` 停在第一条机器指令，`start` 通常已经到了 `main` 附近。
+
+```text
+$ gdb ./direct
+(gdb) starti
+(gdb) x/i $rip
+(gdb) info proc mappings
+(gdb) info auxv
+```
+
+在同一次调试中把 `AT_ENTRY` 的值代入 `tbreak *地址`，再执行 `continue` 和 `x/i $rip`。两处入口的符号都可能显示为 `_start`，用地址所属映射区分。
 
 <a id="dynamic"></a>
 
@@ -421,13 +436,50 @@ objdump -dC -j .plt lazy
 
 库文件找到了，还要按符号作用域、可见性及版本等规则找到定义。共享对象里默认可见的全局符号可能被其他定义抢占（interposition）。隐藏内部实现符号可以缩小导出面，也可能方便直接绑定。修改可见性之前要检查对外 ABI 和插件约定。
 
-| 概念 | 谁决定 | 解决的问题 |
+<a id="pic-pie"></a>
+
+#### 7.1.1 PIC、PIE 和 ASLR 分别决定什么
+
+**PIC（Position Independent Code）** 让同一份机器码适应不同的装载基址。设指令之后的 RIP 为 `B + 0x1036`，目标槽位在 `B + 0x4000`。两者相减时模块装载偏移 `B` 抵消，指令只需编码 `0x2fca`。因此代码页可以保持只读并由多个进程共享。数据区仍可保存绝对地址，也仍可能需要重定位。
+
+**PIE（Position Independent Executable）** 把这种能力用于主程序。`ASLR`（Address Space Layout Randomization）是内核选择映射位置的策略。开启相关随机化后，PIE 主程序的基址可以随执行变化。非 PIE 主程序的地址通常固定，其依赖库和栈仍可随机化。
+
+| 目标 | GCC 编译与链接选项示意 | 常见 ELF 类型 | 通常有 `PT_INTERP` 吗 |
+|---|---|---|---|
+| 普通共享库 | `-fPIC -shared` | `ET_DYN` | 无 |
+| 动态链接的非 PIE 主程序 | `-fno-PIE -no-pie` | `ET_EXEC` | 有 |
+| 动态链接的 PIE 主程序 | `-fPIE -pie` | `ET_DYN` | 有 |
+| 静态非 PIE 主程序 | `-fno-PIE -static -no-pie` | `ET_EXEC` | 无 |
+| 静态 PIE 主程序 | `-fPIE -static-pie` | `ET_DYN` | 无，启动代码可自重定位 |
+
+`-fPIC` 和 `-fPIE` 控制代码生成。前者适合共享库，也可链接进主程序，后者允许编译器利用主程序的符号绑定规则。共享库里的默认可见定义可能被抢占，主程序自身定义通常可以直接引用。`direct` 与 `lazy` 都是 PIE，只有后者依赖 `libsum.so`。仅凭一次直接调用也无法判定整个程序是否静态链接。
+
+<a id="got-plt"></a>
+
+#### 7.1.2 GOT 是地址表，PLT 是跳转代码
+
+| 对比 | GOT（Global Offset Table） | PLT（Procedure Linkage Table） |
 |---|---|---|
-| PIC，`-fPIC` | 编译器 | 生成适合共享对象在不同地址装载的代码 |
-| PIE，`-fPIE -pie` | 编译器和链接器 | 让主程序支持位置无关装载 |
-| ASLR | 操作系统策略 | 运行时随机化部分映射位置 |
-| GOT | 链接器安排、加载器填充相关槽 | 让代码从固定的相对位置读取运行时地址 |
-| PLT | 链接器生成的代码入口 | 让调用者先跳到本地入口，再转去实际目标 |
+| CPU 做什么 | 读取槽中的指针 | 执行跳转指令 |
+| 常见节名 | `.got`、`.got.plt` | `.plt`、`.plt.sec` |
+| 使用者 | 外部数据访问、函数指针和函数调用 | 需要跳板的函数调用 |
+| 绑定后发生什么 | 相关槽保存已解析的地址 | 传统 x86-64 PLT 指令保持不变 |
+
+假设共享库还引用了可被抢占的 `extern int price`。下面三种访问方式各自独立，采用 AT&T 语法。
+
+```asm
+# 读取变量。第一次取指针，第二次才取 int
+movq price@GOTPCREL(%rip), %rax
+movl (%rax), %eax
+
+# lazy / eager 中的函数调用。跳板再读 GOT
+call _Z3addii@PLT
+
+# noplt 中的函数调用。直接从 GOT 取目标
+call *_Z3addii@GOTPCREL(%rip)
+```
+
+`GLOB_DAT` 常用于加载时写入地址，`JUMP_SLOT` 常对应 PLT 调用，可立即或延迟绑定。判断时以最终产物的重定位和指令为准，链接器有时能把间接访问改成直接访问（relaxation）。
 
 ### 7.2 跟踪第一次调用
 
@@ -446,6 +498,14 @@ objdump -dC -j .plt lazy
 5. 后续调用仍可经过 PLT，但第一条间接跳转就能到达已解析的函数。
 
 **延迟绑定推迟的是部分符号解析。** 本例的 `libsum.so` 在启动时已经作为依赖被映射。运行中通过 `dlopen` 加载插件属于另一个时机。共享库已映射也不意味着每个代码页已经驻留。
+
+这里的“第一次”按**调用方 ELF 对象中的重定位槽**理解。同一对象里多个调用点可以复用一个槽，另一个共享库调用同名函数可能有自己的槽。构造函数若先调用 `add`，绑定就可能早于 `main`。未走到的路径可能始终不绑定。普通外部数据引用通常在装载重定位时就要有可用地址。
+
+| 事件 | 触发条件 | 对 `lazy` 的含义 |
+|---|---|---|
+| Loading | 启动依赖或显式请求加载 | 进入主程序前已映射 `libsum.so` |
+| Binding | 立即重定位或第一次经过未绑定的 PLT 槽 | 决定何时把 `add` 的目标地址写入槽 |
+| Demand paging | 访问尚无有效页表映射的页 | 解析器和目标代码都可能缺页，页已在文件缓存中也可能发生 minor fault |
 
 ### 7.3 两份反汇编一样，怎样证明绑定时机不同
 
@@ -469,6 +529,63 @@ done
 - `-fno-plt` 在本例生成经 GOT 的间接调用，相关地址在加载时填好。省去 PLT 跳板仍可能有间接分支。
 - `-Wl,-z,relro,-z,now` 是常见的 full RELRO 组合。链接器安排可保护区域，动态链接器完成所需写入后收紧相应页面权限。立即绑定与只读保护是两个机制。
 - `LD_DEBUG` 很适合确认机制，日志会改变执行成本。收集延迟分布时关掉它。
+
+<a id="dlopen"></a>
+
+### 7.4 同一个 libsum.so，改为运行时选择
+
+普通 `open()` 只返回文件描述符。`dlopen()` 请求进程内的动态链接器取得共享对象的句柄，必要时映射它和依赖、重定位并执行初始化函数。`dlsym()` 按名称查询地址。下面用第 2 节的原库做对照，另存为 `plugin.cpp`。
+
+```cpp
+#include <cstdio>
+#include <dlfcn.h>
+
+int main() {
+    void* h = dlopen("./libsum.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        std::fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    dlerror();  // 清除旧错误
+    void* p = dlsym(h, "_Z3addii");
+    const char* err = dlerror();
+    if (err || !p) {
+        std::fprintf(stderr, "%s\n", err ? err : "null function address");
+        dlclose(h);
+        return 1;
+    }
+    using Add = int (*)(int, int);
+    auto fn = reinterpret_cast<Add>(p);
+    std::printf("sum=%d\n", fn(1, 2));
+    return dlclose(h) == 0 ? 0 : 1;
+}
+```
+
+```bash
+g++ -std=c++20 -O2 plugin.cpp -ldl -o plugin
+nm -D --defined-only libsum.so | grep _Z3addii
+readelf -dW plugin | grep NEEDED
+LD_DEBUG=libs ./plugin
+```
+
+从 `libsum.so` 所在目录运行，`./` 相对于当前工作目录。预期输出 `sum=3`。与 `lazy` 对照，`plugin` 没有直接链接 `-lsum`，启动依赖里也不应有它。缺库时 `lazy` 在进入主程序前失败，`plugin` 可以检查返回值并选择降级。示例沿用现有的 C++ 编码名，实际插件宜提供版本化的 `extern "C"` 入口并约定类型和对象所有权。查到符号并不验证函数签名。
+
+- `RTLD_NOW` 要求在返回前完成必要的符号解析。`RTLD_LAZY` 允许推迟库内部分函数引用的绑定，仍会在本次加载时执行构造函数。`dlsym` 请求的入口在查询时解析。
+- `RTLD_LOCAL` 默认不把该库的符号加入后续加载对象的全局查找范围。重复打开同一命名空间内已加载的库通常复用映射并增加引用计数。`dlclose` 减少引用，不能保证立即卸载。
+
+### 7.5 一个线程加载库，其他线程会停吗
+
+**常规 glibc 路径没有要求所有线程同时停下的步骤。** 区分当前线程同步做的工作、其他线程等待的锁，以及无需等待锁也可能发生的延迟波动。
+
+| 现场 | 当前线程 | 对其他线程的影响 |
+|---|---|---|
+| 首次经过未绑定的 PLT 槽 | 进入解析器，`_dl_fixup` 查符号并通常回填槽 | 并发首次调用可能重复解析。部分依赖维护路径需要加载器锁，不能假定每次都加锁或全程无锁 |
+| 管理线程首次 `dlopen` | 持有递归锁 `dl_load_lock` 的范围可覆盖新库构造函数 | 其他线程的 `dlopen`、`dlsym`、`dlclose` 可能等待。创建线程和动态 TLS 慢路径还可能涉及 TLS 同步 |
+| 交易线程轮询 SPSC，调用已绑定函数 | 正常执行，无需每次重进解析器 | 仍可能受共享业务锁、缓存竞争或页表权限变更引起的跨核 TLB 失效影响。新增映射不必然触发 shootdown |
+
+**一个真实可发生的死锁顺序**：线程 A 在 `dlopen` 中运行插件构造函数，启动 B 后立即 `join`。B 调用 `dlsym`，等待 A 持有的加载器锁。A 又在等 B 退出。递归锁只允许持锁线程自己重入。把启动和等待工作线程的逻辑移到 `dlopen` 返回后的显式初始化函数中，可以打破这条等待链。
+
+这些锁名和路径属于 glibc 实现细节。排查生产问题时对照部署版本，在挂起现场检查所有线程栈，区分加载器、业务锁和 I/O 等待。
 
 <a id="startup"></a>
 
@@ -642,6 +759,22 @@ CPU 从进入用户态开始就执行机器指令。`main` 是语言和运行库
 
 典型 Itanium C++ 异常 ABI 的常规抛出路径会先搜索匹配的处理器，再展开沿途栈帧并执行清理。`.eh_frame` 提供如何恢复调用者状态等信息，语言相关数据指示清理和处理器位置。所谓 zero-cost exceptions 描述的是正常路径避免逐层动态登记处理器的设计，仍有元数据、代码布局和抛出路径成本。异常越过 `noexcept` 边界可能触发终止，不能把它当作正常返回。
 
+<a id="pic-cost"></a>
+
+### 10.3 分支预测和预取能隐藏多少 PIC 成本
+
+回到第 7 节的三条路径。先看最终指令，再判断增加的工作是否落在关键路径上。
+
+| 指令路径 | CPU 可以提前做什么 | 剩余成本 |
+|---|---|---|
+| 本地 `movl price(%rip), %eax` | 直接计算相对地址 | PIC 与非 PIC 可能生成相同的指令 |
+| `call add@plt` 后间接跳转 | 目标稳定时可预测目标，提前取指和推测执行 | 仍需读取真实目标并验证预测，跳板占用前端和分支资源 |
+| 经 GOT 读 `price` | 预取可提高缓存命中率，乱序核心可穿插独立计算 | 第二次 load 的地址依赖第一次 load 的结果。两个 L1 命中仍有依赖链 |
+
+因此，循环里的独立工作可能掩盖一次额外读取，逐笔串行决策却可能暴露这段延迟。编译器还可能把不变的 GOT 读取提到循环外。不能从源代码直接推算每笔多几个周期。
+
+**对照方法**　比较第 2 节的 `eager` 和 `noplt` 时，先确认二者都已完成绑定，再用相同输入循环调用并消费结果，把 `printf` 放到计时区外。独立输入测吞吐，上一轮输出作为下一轮输入测依赖链，注意避免有符号溢出。比较 `direct` 与 `lto` 时要单独检查内联和常量折叠，不能把整个差值归给 PIC。
+
 延伸阅读：[C++ Execution Model](./C%2B%2B%20Execution%20Model.md) · [对象生命周期与别名规则](./C%2B%2B%20对象生命周期与别名规则.md)
 
 <a id="memory"></a>
@@ -759,6 +892,13 @@ Linux 的 overcommit 策略影响内存承诺检查。模式 0 使用启发式�
 4. 再比较吞吐、尾延迟、启动时长和常驻内存。`-O3`、LTO、PGO 和 BOLT 可能改善热路径，也可能改变布局、增大代码或让低频路径退化。PGO 要检查训练流量是否覆盖罕见消息。
 5. `-march=native` 可能生成部署机不支持的指令。生产构建应明确 CPU 基线，必要时做运行时分派，并检查真实产物的反汇编。
 
+### 12.3 在线切换策略时，发布与回收分开处理
+
+1. 管理线程先加载候选库、缓存入口、检查 ABI 并构造实例。失败时保留旧版本。工作线程上的 TLS 和罕见分支另行预热。
+2. 把实例、函数表和库句柄作为同一版本管理。发布前完成初始化，读者在受保护的读区内取得版本。release/acquire 能保证初始化可见，不能证明旧读者已经退出。
+3. 切换后等旧调用、排队回调和后台线程全部结束。可用覆盖所有读者的 epoch 或 QSBR 协议。先调用旧库提供的销毁函数，再释放句柄。仍有虚表、析构器或函数指针指向旧库时卸载，可能跳进已解除的映射。
+4. 单独比较无加载、后台加载、实际切换三个时间窗的交易线程尾延迟。若无法证明安全回收，可在受控的内存预算内保留旧库到进程退出，或考虑独立进程切换。
+
 <a id="debug"></a>
 
 ## 13. 从错误信息倒推故障阶段
@@ -834,5 +974,9 @@ Linux 的 overcommit 策略影响内存承诺检查。模式 0 使用启发式�
 | ELF 程序头和动态表 | [ELF gABI Program Loading](https://gabi.xinuos.com/elf/07-pheader.html)、[Dynamic Linking](https://gabi.xinuos.com/elf/08-dynamic.html)、[elf(5)](https://man7.org/linux/man-pages/man5/elf.5.html) |
 | 内核换入映像及 auxv | [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)、[getauxval(3)](https://man7.org/linux/man-pages/man3/getauxval.3.html)、[Linux binfmt_elf.c](https://codebrowser.dev/linux/linux/fs/binfmt_elf.c.html) |
 | 动态链接与启动源码 | [ld.so(8)](https://man7.org/linux/man-pages/man8/ld.so.8.html)、[glibc dl-init.c](https://codebrowser.dev/glibc/glibc/elf/dl-init.c.html)、[x86-64 start.S](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/start.S.html)、[libc-start.c](https://codebrowser.dev/glibc/glibc/csu/libc-start.c.html) |
+| PIE 与地址随机化 | [GCC Link Options](https://gcc.gnu.org/onlinedocs/gcc/Link-Options.html)、[Linux randomize_va_space](https://docs.kernel.org/admin-guide/sysctl/kernel.html#randomize-va-space) |
+| 运行时加载与查找 | [dlopen(3)](https://man7.org/linux/man-pages/man3/dlopen.3.html)、[dlsym(3)](https://man7.org/linux/man-pages/man3/dlsym.3.html) |
+| glibc 加载锁与构造函数 | [dl-open.c](https://codebrowser.dev/glibc/glibc/elf/dl-open.c.html)、[dlsym.c](https://codebrowser.dev/glibc/glibc/dlfcn/dlsym.c.html)、[dl-tls.c](https://codebrowser.dev/glibc/glibc/elf/dl-tls.c.html) |
+| 延迟解析与依赖维护 | [dl-runtime.c](https://codebrowser.dev/glibc/glibc/elf/dl-runtime.c.html)、[dl-lookup.c](https://codebrowser.dev/glibc/glibc/elf/dl-lookup.c.html) |
 | 缺页、锁页、测试接口 | [mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)、[madvise(2)](https://man7.org/linux/man-pages/man2/madvise.2.html)、[getrusage(2)](https://man7.org/linux/man-pages/man2/getrusage.2.html)、[mlock(2)](https://man7.org/linux/man-pages/man2/mlock.2.html) |
 | 分配、OOM 与 NUMA | [malloc(3)](https://man7.org/linux/man-pages/man3/malloc.3.html)、[Overcommit Accounting](https://docs.kernel.org/mm/overcommit-accounting.html)、[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)、[NUMA Memory Policy](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html) |
