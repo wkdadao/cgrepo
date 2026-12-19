@@ -2,7 +2,7 @@
 
 **面试前 5 分钟**　先读英文速答，再手算第 2 节的 `0x0204`，解释第 4 节的删除反例，最后用第 7 节的订单回放收尾。
 
-[选型](#choice) · [SwissTable 查找](#lookup) · [C++20 手写题](#code) · [插入与删除](#erase) · [性能推导](#cost) · [C++ 陷阱](#cpp) · [HFT 回放](#replay) · [追问自测](#questions) · [源码](#sources)
+[选型](#choice) · [SwissTable 查找](#lookup) · [Memory Layout](#layout) · [C++20 手写题](#code) · [插入与删除](#erase) · [性能推导](#cost) · [C++ 陷阱](#cpp) · [HFT 回放](#replay) · [追问自测](#questions) · [源码](#sources)
 
 ## 60 秒英文速答
 
@@ -21,7 +21,7 @@
 - **冲突后去哪里**：线性探测、三角数探测、双重散列。Robin Hood 还规定碰撞时谁留下，通常让已走得更远的元素优先。
 - **查找如何排除候选和终止**：完整 Key、短指纹、空槽、探测距离或溢出信息。SIMD 是加速筛选的一种手段。
 
-例如 Abseil 的 flat 和 node 变体可以使用相似的探测机制，却提供不同的对象地址保证。C++23 的 `std::flat_map` 是有序关联容器，默认底层是两条有序对应的键、值序列，查找 O(log N)，中间插入通常 O(N)。
+例如 Abseil 的 flat 和 node 变体可以使用相似的探测机制，却提供不同的对象地址保证。C++23 的 `std::flat_map` 是有序关联容器，默认使用两个按下标对应的 vector，键序列有序，查找 O(log N)，中间插入通常 O(N)。
 
 | 方案 | 核心机制 | 适合拿来比较的场景 | 主要代价 |
 |---|---|---|---|
@@ -39,9 +39,69 @@
 <a id="lookup"></a>
 ## 2. SwissTable 的一次 find
 
-### 2.1 为什么先读控制字节
+<a id="layout"></a>
+### 2.1 Memory Layout：Key 和 Value 分开放吗？
 
-假设 Key 和 Value 各 8B，再加 1B 状态。常见 8B 对齐下，AoS 的 `sizeof(Slot)` 为 24B，16 个 Slot 跨度 384B。分离后，初筛只需读取连续的 16B 控制信息。**跨度不等于实际内存流量**，缓存命中、跨行、预取和提前退出都会影响结果。命中仍需访问真实 Slot。
+**英文速答**
+
+> In Abseil’s flat hash map, the control bytes are separate, but each occupied slot stores the key and value together. SIMD scans the control bytes first. When a lookup hits and immediately uses a small value, the key and value often share a cache line. For a large order object, I’d also benchmark a compact handle into a stable pool.
+
+**白板画法**：先画 Ctrl 数组，再画 Slot 数组。用同一个下标 `i` 把 `ctrl[i]` 连到 `slots[i].key` 和 `slots[i].value`。两个区域可以来自同一次分配。分区存放与分配次数是两个问题。
+
+#### 三种布局放在一起看
+
+下面只展示字段布局。假设 N 为槽位数，Key、Value 都是 8B 整数。省略 sentinel、镜像字节、原始存储与对象生命周期管理。
+
+```cpp
+using K = std::uint64_t;
+using V = std::uint64_t;
+
+// A. AoS：每个槽自带状态
+struct Slot { K key; V value; std::int8_t ctrl; };
+Slot a[N];
+
+// B. SwissTable 风格：控制字节独立，K/V 成对
+struct Entry { K key; V value; };
+std::int8_t ctrl_b[N];
+Entry b[N];
+
+// C. 完全 SoA：控制字节、Key、Value 各有自己的数组
+std::int8_t ctrl_c[N];
+K keys[N];
+V values[N];
+```
+
+| 对比项 | A · AoS | B · SwissTable 风格 | C · 完全 SoA |
+|---|---|---|---|
+| 每个逻辑槽的典型空间 | 24B，含 7B 尾部填充 | 1 + 16 = 17B | 1 + 8 + 8 = 17B |
+| 相邻 Key 的地址间距 | 24B | 16B | 8B |
+| 初筛 16 个位置 | 状态分散在 16 个结构体内 | 连续 16B Ctrl | 连续 16B Ctrl |
+| 指纹命中后 | 读 `a[i].key` | 读 `b[i].key` | 读 `keys[i]` |
+| 命中后消费 Value | `a[i].value` | `b[i].value` | `values[i]` |
+
+以上按常见 8B 对齐 ABI 估算，实际用 `sizeof` 和 `alignof` 核实。**每槽成本不等于每个有效元素的成本**。例如占用率为 7/8 时，B 平均约为 `17 ÷ 0.875 ≈ 19.4B` 每个有效元素，尚未计入表头、镜像和分配器开销。16 个 A 槽跨度 384B，也不表示每次查找都从内存读取 384B。
+
+#### 哪种布局少读一条 Cache Line？
+
+假设缓存行 64B，数组首地址按 64B 对齐，查找下标 6（从 0 开始）。以下只计算地址落在哪一行，不推断实际 cache miss 次数。
+
+- **B 命中后读 Value**：`b[6].key` 与 `b[6].value` 的字节偏移分别为 96 和 104，都在偏移 64～127 的同一行。读 Key 时通常就把 Value 一起带进来了。
+- **C 命中后读 Value**：`keys[6]` 与 `values[6]` 分别在各自数组的偏移 48，一般涉及两条不同的行。若只做 `contains()`，就无需读 Value 数组。
+- **B 和 C 都没有指纹候选**：只检查 Ctrl 就能排除当前组，两者都无需读取完整 Key。若 14 个无关指纹独立均匀，约 89.6% 的组属于这种情况，推导见[第 5 节](#cost)。
+- **指纹碰撞多或批量扫描 Key**：C 每条对齐缓存行可放 8 个 Key，B 可放 4 对 K/V。若只用 Key，C 让同样大小的缓存容纳更多 Key，也方便直接用 SIMD 比较整数。命中率低本身不足以证明 C 更快。
+
+#### 大型 OrderState 怎么选？
+
+| 业务访问方式 | 优先测试的布局 | 要验证的成本 |
+|---|---|---|
+| `OrderId → uint32_t`，命中就读索引 | B，索引与 Key 同槽 | 实际 padding、命中延迟 |
+| 只查订单是否存在，偶尔读取大对象 | C，或拆出少量热字段 | C 仍按容量为每个 Value 预留空间，rehash 时可能搬移大对象 |
+| `OrderId → 256B OrderState`，跨回调持有对象 | B 存 Handle，独立稳定对象池存订单 | 多一次依赖加载，校验 generation，处理并发回收 |
+| 经常全量扫描活跃订单 | 紧凑 Entry 数组加哈希索引 | 删除时维护被移元素的反向索引 |
+
+**区分三个容易混淆的设计**：完全 SoA 用相同下标访问 `keys[i]` 与 `values[i]`。紧凑索引表通过 `entries[buckets[i].index]` 间接访问，Key 和 Value 仍可成对存放。C++23 的 `std::flat_map` 默认用两个 vector 分开存放键和值，按 Key 排序并保持下标对应，Value 本身无需有序。分离 K/V 后，迭代器通常通过引用对或代理对象把二者组合起来，不能假设底层存在一个可取地址的完整 pair 对象。
+
+#### Control Byte 的编码
 
 | 控制字节 | 有符号值 | 含义 | 能否单独证明后续组无目标 |
 |---|---:|---|---|
