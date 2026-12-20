@@ -41,7 +41,56 @@
 using Types = std::tuple<int, double, const long, float&>;
 ```
 
+### 为什么主模板和偏特化的形参可以不同？
+
+**主模板（Primary Template）与偏特化（Partial Specialization）各自声明独立的模板形参列表。名称、数量、声明顺序，甚至形参种类都可以不同。** 主模板可以提供默认实现，也可以只声明，留给特化提供定义。
+
+```cpp
+template<class Container>                  // 主模板只有一个类型形参
+struct ArrayInfo {
+    static constexpr bool matched = false;
+};
+
+template<std::size_t N, class U>           // 偏特化先声明数值 N，再声明类型 U
+struct ArrayInfo<std::array<U, N>> {       // 匹配模式中 U 在前，N 在后
+    static constexpr bool matched = true;
+    using element_type = U;
+    static constexpr std::size_t size = N;
+};
+
+using Info = ArrayInfo<std::array<double, 4>>;
+static_assert(!ArrayInfo<int>::matched);
+static_assert(Info::matched && Info::size == 4);
+static_assert(std::is_same_v<Info::element_type, double>);
+```
+
+读代码时分两层看：
+
+- **外层** `ArrayInfo<...>` 仍只接收一个类型实参，即完整的 `std::array<double, 4>`。这一层必须符合主模板的要求。
+- **内层** 编译器用 `std::array<U, N>` 匹配这个类型，按模式中的位置推导出 `U = double`、`N = 4`。把声明顺序改成 `template<class U, std::size_t N>` 也得到相同结果。
+
+偏特化仍须比主模板更特化，且自己的形参必须能从模式中推导。若额外声明一个没出现在模式里的 `class X`，编译器无法确定 X。仅把 `Container` 改名为 `U` 并写成 `ArrayInfo<U>`，没有增加约束，也不能构成合法偏特化。
+
 ### A. 函数模板从实参类型提取索引
+
+**当编译器能从函数实参推导出全部所需的模板实参时，调用者可以省略整个 `<...>`。** 也可以显式指定前几个模板实参，让编译器推导其余部分。
+
+```cpp
+template<class T1, class T2>
+constexpr auto f(T1 x, T2 y) { return std::pair{x, y}; }
+
+static_assert(std::is_same_v<decltype(f(1, 2.5)), std::pair<int, double>>);
+static_assert(f(1, 2.5) == f<int, double>(1, 2.5));
+static_assert(std::is_same_v<decltype(f<long>(1, 2.5)), std::pair<long, double>>);
+```
+
+| 调用 | T1 | T2 |
+|---|---|---|
+| `f(1, 2.5)` | 推导为 int | 推导为 double |
+| `f<int, double>(1, 2.5)` | 显式指定 int | 显式指定 double |
+| `f<long>(1, 2.5)` | 显式指定 long，实参 1 转换为 long | 推导为 double |
+
+前两行调用同一个函数模板实例。第三行说明显式指定类型可能改变实例化结果。显式模板实参从左往右填写，不能跳过第一个只填写第二个。因此设计接口时，通常把调用者必须指定的形参放在前面，把可推导的放在后面。下面的 `check_tuple_impl` 就采用这种顺序。
 
 ```cpp
 namespace indexed {
@@ -79,8 +128,8 @@ static_assert(check_tuple<std::array<int, 3>, int>());
 如果改用类模板传递序列，主模板必须接收全部三个输入。只写 `Impl<std::index_sequence<I...>>` 会让 Tuple 和 T 无处推导。
 
 ```cpp
-template<class Tuple, class T, class Seq>
-struct Impl;
+template<class A, class B, class Seq>
+struct Impl;  // 主模板只声明，A、B 与下面的 Tuple、T 无需同名
 
 template<class Tuple, class T, std::size_t... I>
 struct Impl<Tuple, T, std::index_sequence<I...>>
